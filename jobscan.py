@@ -35,7 +35,7 @@
   python3 jobscan.py find [--company 公司] [--job 岗位] | --batch 条件.json   在已保存结果里查找（每批最多 3 个条件）
   python3 jobscan.py profile [show|set|clear]         管理精炼规则、经验包选择与个人经历档案
   python3 jobscan.py company [list|get|check|save|remove]   管理已核查公司的本地速查备忘
-  python3 jobscan.py review [status|next|mark|archive] 管理精炼复核断点进度与复核归档校验
+  python3 jobscan.py review [status|next|mark|jd|archive] 管理精炼复核断点进度、详情 JD 查重与复核归档校验
   python3 jobscan.py seen                            看过的记录有多少条
   python3 jobscan.py seen clear                      清空看过的记录（想全部重新看一遍时用）
   python3 jobscan.py task set 项 [项…]               记下使用者交代的几件事，按顺序做（项：boss:标签、zhilian:标签、boss:全部、两边；两边按 --first 的先后）
@@ -51,6 +51,7 @@
 数据都在 data/ 下（config.json、blacklist.json、applied.json、seen.json、progress.json、profile.json、companies.json、review.json、backups/、inject_*.js、results/），不提交到仓库。
 """
 import datetime
+import difflib
 import glob
 import hashlib
 import json
@@ -1032,24 +1033,45 @@ LOGIN_STOP = ('全部停下，后面几件也先不做。请使用者在 Chrome 
 LOGIN_CHECK = '（这件上次是没登录停下的：先核实已登录，列表页执行 window.__sLogin() 返回 ok 再扫；不是 ok 就停下告诉使用者）'
 
 
+def _norm_search_tag(tag):
+    m = re.match(r'^(?:搜|搜索|search)[:：]\s*(.*)$', tag.strip(), re.I)
+    if not m:
+        return None
+    kw = m.group(1).strip()
+    if not kw:
+        raise Stop('搜索词不能为空：写成 boss:搜:关键词、zhilian:搜:关键词 或 两边:搜:关键词')
+    if any(c in kw for c in '|@=;&?'):
+        raise Stop('搜索词里不能带 | @ = ; & ? 这些符号')
+    return '搜:' + kw
+
+
 def parse_task(s, first=None):
-    """「boss」「zhilian:标签」「boss:全部」「两边」→ [(平台, 标签)]。
+    """「boss」「zhilian:标签」「boss:全部」「boss:搜:词」「两边」「两边:搜:词」→ [(平台, 标签)]。
     「两边」（「开始」「两边都扫」）= 两边全部标签，按使用者选的先扫平台排，没选就停下先问。"""
     p, _, tag = s.replace('：', ':').partition(':')
     p, tag = p.strip().lower(), tag.strip()
+    search_tag = _norm_search_tag(tag) if tag else None
     if p in ('两边', 'both', '开始', '全部开始'):
-        if tag:
-            raise Stop('「两边」后面不能带标签，要分开写：boss:标签 zhilian:标签')
+        if tag and not search_tag:
+            raise Stop('「两边」后面不能带标签，要分开写：boss:标签 zhilian:标签（按关键词搜请写：两边:搜:关键词）')
         if first not in PLATFORMS:
             raise Stop(ASK_FIRST)
-        return [(first, ALL), ('zhilian' if first == 'boss' else 'boss', ALL)]
+        want = search_tag or ALL
+        return [(first, want), ('zhilian' if first == 'boss' else 'boss', want)]
     if p not in PLATFORM_ALIAS:
         raise Stop('任务的平台只能是 boss、zhilian 或「两边」，收到：' + s)
-    return [(PLATFORM_ALIAS[p], ALL if tag in ALL_WORDS else tag)]
+    return [(PLATFORM_ALIAS[p], search_tag if search_tag else (ALL if tag in ALL_WORDS else tag))]
 
 
 def task_label(t):
-    return '%s %s' % (PLATFORMS[t['platform']], '全部标签' if t['tag'] == ALL else t['tag'] or '当前列表')
+    tag = t['tag']
+    if tag == ALL:
+        label = '全部标签'
+    elif tag.startswith('搜:'):
+        label = '搜索「%s」' % tag[2:]
+    else:
+        label = tag or '当前列表'
+    return '%s %s' % (PLATFORMS[t['platform']], label)
 
 
 def all_hint(items, k):
@@ -1552,6 +1574,7 @@ def cmd_save(args):
     meta['reappeared'] = sum(1 for r in rows if r.get('reappeared'))
     meta['changed'] = sum(1 for r in rows if r.get('changed'))
     meta['near'] = find_near(p, rows)
+    meta['jd_sim'] = find_jd_similar(p, rows)
     meta['watch'] = find_watch(rows, cfg_now)
     for why, k in (('投过', 'applied'), ('看过', 'seen'), ('重复', 'dup'), ('高频刷新', 'freq')):
         meta[k] = sum(1 for r in skipped if r['why'] == why)
@@ -1863,6 +1886,74 @@ def find_near(platform, rows):
     return n
 
 
+JD_MIN_LEN = 24
+JD_SIM_THRESHOLD = 0.75
+JD_MAX_STORE = 600
+
+
+def _jd_norm(s):
+    """提取 JD 中连续的中文、英文与数字，去掉标点空白，用于比对换名重发。"""
+    return re.sub(r'[^\u4e00-\u9fffa-z0-9]+', '', str(s or '').lower())[:JD_MAX_STORE]
+
+
+def _jd_sim(a, b):
+    """计算两段 JD 的相似度（只计长度 >= 4 的连续重合片段占较短文本的比例，兼容智联列表前缀与完整 JD 跨平台比对）。"""
+    na, nb = _jd_norm(a), _jd_norm(b)
+    shorter = min(len(na), len(nb))
+    if shorter < JD_MIN_LEN:
+        return 0.0
+    sm = difflib.SequenceMatcher(None, na, nb, autojunk=False)
+    matched = sum(blk.size for blk in sm.get_matching_blocks() if blk.size >= 4)
+    return matched / shorter
+
+
+def find_jd_similar(platform, rows):
+    """留下的岗位若有 JD 文本（如智联列表描述开头），与同公司不同岗名的本次/历史带 JD 记录比对，命中高相似记入 r['jd_sim']。"""
+    jd_pools = []
+    for why, entries in (('投过的', load('applied.json', [])), ('看过的', load('seen.json', []))):
+        by = {}
+        for e in entries:
+            if len(_jd_norm(e.get('desc'))) >= JD_MIN_LEN:
+                by.setdefault(co_norm(e.get('company')), []).append(e)
+        jd_pools.append((why, by))
+    n = 0
+    for i, r in enumerate(rows):
+        if len(_jd_norm(r.get('desc'))) < JD_MIN_LEN:
+            continue
+        c = co_norm(r['company'])
+        rk = job_key(r['job'])
+        hits = []
+        for j in range(i):
+            o = rows[j]
+            if co_eq_n(co_norm(o['company']), c) and job_key(o['job']) != rk:
+                sim = _jd_sim(r['desc'], o.get('desc'))
+                if sim >= JD_SIM_THRESHOLD:
+                    hits.append((sim, '第 %d 条「%s」' % (j + 1, o['job']), o))
+        for why, by in jd_pools:
+            for ec, es in by.items():
+                if co_eq_n(ec, c):
+                    for e in reversed(es):
+                        if job_key(e.get('job')) == rk:
+                            continue
+                        sim = _jd_sim(r['desc'], e.get('desc'))
+                        if sim >= JD_SIM_THRESHOLD:
+                            other = e.get('platform') and e['platform'] != platform
+                            label = '%s%s「%s」%s' % (why, '（%s）' % PLATFORMS[e['platform']] if other else '', e['job'],
+                                                     '（%s）' % e['date'] if e.get('date') else '')
+                            hits.append((sim, label, e))
+        hits.sort(key=lambda x: -x[0])
+        out, labels = [], set()
+        for sim, label, o in hits:
+            if label not in labels and len(out) < 3:
+                labels.add(label)
+                same, diff = compare(r, o)
+                out.append({'with': label, 'sim': int(round(sim * 100)), 'same': '、'.join(same) or '—', 'diff': verdict(same, diff, near=True)})
+        if out:
+            r['jd_sim'] = out
+            n += 1
+    return n
+
+
 def find_watch(rows, cfg):
     """用关注清单匹配留下的岗位（仅高亮提醒，不筛选）。返回命中的条数。"""
     companies, words = _watch_items(cfg)
@@ -1902,6 +1993,8 @@ def summary(m):
         s += '。其中 %d 条是你 %d 天前看过、消失很久又重新出现的（已标出提醒）' % (m['reappeared'], m.get('reappear_days') or REAPPEAR_DEFAULT)
     if m.get('changed'):
         s += '。其中 %d 条同公司同岗位重发时招聘人或薪资/要求有变动（已标出差异提醒）' % m['changed']
+    if m.get('jd_sim'):
+        s += '。其中 %d 条疑似换名重发（同公司 JD 高度相似，已标出提醒）' % m['jd_sim']
     if m.get('watch'):
         s += '。特别留意命中 %d 条，已列在清单最前面' % m['watch']
     if m.get('near'):
@@ -1959,6 +2052,18 @@ def render_md(m, rows, blocked, skipped=()):
                 i, cell(r['company']), cell(r['job']), cell(r.get('location') or '—'),
                 cell(r['salary']), cell(pub), cell(tip), r['link']))
         out.append('')
+    jd_rows = [(i, r) for i, r in enumerate(rows, 1) if r.get('jd_sim')]
+    if jd_rows:
+        out += ['', '## 疑似换名重发提醒（同公司 JD 高度相似）', '', '| # | 公司 | 岗位 | 地点 | 薪资 | 发布时间 | 相似历史岗位 | 链接 |', '|---|---|---|---|---|---|---|---|']
+        for i, r in jd_rows:
+            pub = r['published'] or ('不显示' if p == 'boss' else '不明')
+            if r.get('note'):
+                pub += '（' + r['note'] + '）'
+            tip = '；'.join('相似度 %d%%：%s' % (x['sim'], x['with']) for x in r['jd_sim'])
+            out.append('| %d | %s | %s | %s | %s | %s | %s | [打开](%s) |' % (
+                i, cell(r['company']), cell(r['job']), cell(r.get('location') or '—'),
+                cell(r['salary']), cell(pub), cell(tip), r['link']))
+        out.append('')
     out += ['| # | 公司 | 岗位 | 地点 | 薪资 | 发布时间 | 链接 |', '|---|---|---|---|---|---|---|']
     for i, r in enumerate(rows, 1):
         pub = r['published'] or ('不显示' if p == 'boss' else '不明')
@@ -1966,7 +2071,8 @@ def render_md(m, rows, blocked, skipped=()):
             pub += '（' + r['note'] + '）'
         ra_mark = '（★时隔 %d 天重现）' % r['reappeared']['gap'] if r.get('reappeared') else ''
         ch_mark = '（★条件变动：%s）' % r['changed']['diff'] if r.get('changed') else ''
-        job = r['job'] + ('（★留意：' + '、'.join(r['watch']) + '）' if r.get('watch') else '') + ra_mark + ch_mark + ('（有相近的，见下表）' if r.get('near') else '')
+        jd_mark = '（★疑似换名重发）' if r.get('jd_sim') else ''
+        job = r['job'] + ('（★留意：' + '、'.join(r['watch']) + '）' if r.get('watch') else '') + ra_mark + ch_mark + jd_mark + ('（有相近的，见下表）' if r.get('near') else '')
         out.append('| %d | %s | %s | %s | %s | %s | [打开](%s) |' % (i, cell(r['company']), cell(job), cell(r.get('location') or '—'),
                                                          cell(r['salary']), cell(pub), r['link']))
     near = [(i, r, x) for i, r in enumerate(rows, 1) for x in r.get('near', [])]
@@ -2427,6 +2533,97 @@ def cmd_review(args):
         pend = sum(sum(1 for x in b.get('items', []) if x.get('status') == 'pending') for b in batches)
         print('已更新 %d 条复核结论（当前还剩 %d 条待复核）。' % (changed, pend))
         return 0
+    if sub == 'jd':
+        jid, rest = _pop_opt(rest, '--id')
+        co, rest = _pop_opt(rest, '--company')
+        jb, rest = _pop_opt(rest, '--job')
+        plat, rest = _pop_opt(rest, '--platform')
+        txt, rest = _pop_opt(rest, '--text')
+        fn, rest = _pop_opt(rest, '--file')
+        check_only = '--check-only' in rest
+        rest = [a for a in rest if a != '--check-only']
+        if rest:
+            raise Stop('不认识的参数：' + ' '.join(rest))
+        if bool(txt) == bool(fn):
+            raise Stop('要传 --text "JD正文" 或 --file JD文件.txt（二选一）')
+        if fn:
+            try:
+                txt = open(fn, encoding='utf-8').read()
+            except OSError as err:
+                raise Stop('读取 JD 文件失败：' + str(err))
+        cleaned = re.sub(r'\s+', ' ', str(txt or '')).strip()[:JD_MAX_STORE]
+        if len(_jd_norm(cleaned)) < JD_MIN_LEN:
+            raise Stop('JD 内容太短（去掉标点空白后不足 %d 字），无法可靠比对' % JD_MIN_LEN)
+        uid = job_id(jid) if jid else ''
+        seen = load('seen.json', [])
+        target = None
+        if uid:
+            for e in reversed(seen):
+                if e.get('id') == uid and (not plat or e.get('platform') == plat):
+                    target = e
+                    break
+        elif co and jb:
+            for e in reversed(seen):
+                if (not plat or e.get('platform') == plat) and co_eq(e.get('company'), co) and job_key(e.get('job')) == job_key(jb):
+                    target = e
+                    break
+        if target:
+            co = co or target.get('company') or ''
+            jb = jb or target.get('job') or ''
+            plat = plat or target.get('platform') or ''
+        elif uid:
+            for b in reversed(batches):
+                for x in b.get('items', []):
+                    if x.get('id') == uid:
+                        co = co or x.get('company') or ''
+                        jb = jb or x.get('job') or ''
+                        plat = plat or b.get('platform') or ''
+                        break
+                if co:
+                    break
+        if not co:
+            raise Stop('找不到对应公司：请传 --id 岗位编号（须已 save）或同时传 --company "公司" --job "岗位"')
+        hits, compared = [], 0
+        for why, entries in (('投过的', load('applied.json', [])), ('看过的', seen)):
+            for e in reversed(entries):
+                if target is not None and e is target:
+                    continue
+                if uid and e.get('id') == uid:
+                    continue
+                if co_eq(e.get('company'), co):
+                    if len(_jd_norm(e.get('desc'))) < JD_MIN_LEN:
+                        continue
+                    compared += 1
+                    sim = _jd_sim(cleaned, e.get('desc'))
+                    if sim >= JD_SIM_THRESHOLD:
+                        ep = e.get('platform')
+                        other = ep and plat and ep != plat
+                        label = '%s%s「%s」%s' % (
+                            why, '（%s）' % PLATFORMS.get(ep, ep) if other else '',
+                            e.get('job') or '—', '（%s）' % e['date'] if e.get('date') else '')
+                        hits.append((sim, label, e))
+        saved = False
+        if not check_only and target is not None:
+            target['desc'] = cleaned
+            dump('seen.json', seen)
+            saved = True
+        hits.sort(key=lambda x: -x[0])
+        if hits:
+            print('⚠ 疑似换名重发（同公司 JD 高度相似，已比对 %d 条带 JD 记录）：' % compared)
+            shown, seen_lbl = 0, set()
+            for sim, label, e in hits:
+                if label in seen_lbl or shown >= 5:
+                    continue
+                seen_lbl.add(label)
+                shown += 1
+                print('- 相似度 %d%%｜%s｜薪资：%s｜地点：%s' % (
+                    int(round(sim * 100)), label, e.get('salary') or '—', e.get('location') or '—'))
+            if saved:
+                print('已保存本次 JD 摘要到看过记录，供后续比对。')
+        else:
+            tail = '，已保存本次 JD 摘要供后续比对。' if saved else '。'
+            print('未发现同公司高度相似的历史 JD（已比对同公司 %d 条带 JD 记录）%s' % (compared, tail))
+        return 0
     if sub == 'archive':
         plat, rest = _pop_opt(rest, '--platform')
         fn, rest = _pop_opt(rest, '--file')
@@ -2467,7 +2664,7 @@ def cmd_review(args):
         dump('review.json', rev)
         print('已校验并归档复核报告：' + out_path)
         return 0
-    raise Stop('review 后面只能是 status、next、mark、archive')
+    raise Stop('review 后面只能是 status、next、mark、jd、archive')
 
 
 # ---------- 用例闸门 ----------

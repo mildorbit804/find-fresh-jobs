@@ -29,6 +29,20 @@ function fakePage(platform, pages, opt) {
       this.parentElement.className += ' intention-tabs__item--active';
       this.className += ' active';
     } }));
+  const searchInp = { value: '', events: [], dispatchEvent(e) { this.events.push(e); } };
+  const searchBtn = { clicked: 0, click() {
+    this.clicked++;
+    if (opt.searchStuck) return;
+    const q = searchInp.value;
+    win.location.search = platform === 'boss' ? '?city=101030100&query=' + encodeURIComponent(q) : '?pageMode=search&jl=531&kw=' + encodeURIComponent(q);
+    if (opt.searchPages) {
+      list.length = 0;
+      pending.length = 0;
+      list.push(...opt.searchPages[0]);
+      pending.push(...opt.searchPages.slice(1));
+      state.hasMore = vmBoss.hasMore = pending.length > 0 || !!opt.moreForever;
+    }
+  } };
   const doc = {
     title: opt.title || '职位列表',
     body: { scrollHeight: 5000, appendChild() {}, innerText: opt.bodyText || '' },
@@ -39,6 +53,10 @@ function fakePage(platform, pages, opt) {
       if (sel === '#root') return platform === 'zhilian' ? { __vue__: { $store: { state } } } : null;
       if (sel === '.job-detail-box') return platform === 'boss' ? { __vue__: vmBoss, parentElement: null } : null;
       if (sel === '#wrap') return platform === 'boss' && opt.bossUser ? { __vue__: { $store: { state: opt.bossUser } } } : null;
+      if (!opt.noSearch && platform === 'boss' && sel.indexOf('placeholder*="搜索"') >= 0) return searchInp;
+      if (!opt.noSearch && platform === 'boss' && sel === 'a.search-btn') return searchBtn;
+      if (!opt.noSearch && platform === 'zhilian' && sel === 'input.query-sug__input') return searchInp;
+      if (!opt.noSearch && platform === 'zhilian' && sel === 'button.query-sug__button') return searchBtn;
       return null;
     },
     querySelectorAll: sel => {
@@ -48,8 +66,8 @@ function fakePage(platform, pages, opt) {
     },
   };
   const win = {
-    document: doc, console, Event: function Event() {}, innerHeight: 800,
-    location: platform === 'boss' ? { hostname: 'www.zhipin.com', pathname: opt.path || '/web/geek/jobs' } : { hostname: opt.host || 'www.zhaopin.com', pathname: '/jobs/' },
+    document: doc, console, Event: function Event() {}, URLSearchParams, innerHeight: 800,
+    location: platform === 'boss' ? { hostname: 'www.zhipin.com', pathname: opt.path || '/web/geek/jobs', search: opt.search || '' } : { hostname: opt.host || 'www.zhaopin.com', pathname: '/jobs/', search: opt.search || '' },
     scrollTo: (x, y) => { if (y >= 5000) push(); },
     dispatchEvent() {},
     setTimeout: (f) => setImmediate(f),
@@ -57,7 +75,7 @@ function fakePage(platform, pages, opt) {
     Math,
   };
   win.window = win;
-  return { win, state, tabs, sortBtn };
+  return { win, state, tabs, sortBtn, searchInp, searchBtn };
 }
 
 function load(srcs, platform, pages, opt) {
@@ -325,14 +343,14 @@ const CASES = {
     eq(w.__sState.why, '超过7天'); ok(w.__sState.sorted, '没切到最新');
     const c = w.__sCount(); eq(c.留, 20); eq(c.超过天数, 20, '应该在第 2 屏停下');
   },
-  async '智联没切到最新：不按天数停，翻到底'(S) {
+  async '智联没切到最新：直接停下，不按默认排序白翻'(S) {
     const p1 = [], p2 = [];
     for (let i = 0; i < 20; i++) p1.push(zp('a' + i, at(10, '10:00')));
     for (let i = 0; i < 20; i++) p2.push(zp('b' + i, at(1, '10:00')));
     const { win: w } = load(S, 'zhilian', [p1, p2], { noSort: true }); w.__sInit(cfg());
     w.__sRun(); await settle(w);
-    eq(w.__sState.why, '到底'); ok(!w.__sState.sorted);
-    eq(w.__sCount().留, 20, '第 2 屏新的没读到');
+    eq(w.__sState.why, '没切到最新排序'); ok(!w.__sState.sorted);
+    eq(Object.keys(w.__sRows).length, 0, '没切到最新时不该继续翻默认排序');
   },
   async 'Boss 翻到 hasMore=false，黑名单照拦'(S) {
     const { win: w, tabs } = load(S, 'boss', [[bp('a1', '甲乙科技'), bp('a2')], [bp('b1'), bp('b2', '示例市甲乙科技有限公司')]], { tabs: ['推荐', '运营专员(示例)'] });
@@ -486,6 +504,67 @@ const CASES = {
     eq(b.win.__sCount().关键词, 0, '别的标签被误拦了');
     eq(b.win.__sCount().留, 2);
   },
+  async 'Boss 关键词搜索：填词点击搜索并沿用黑名单和看过'(S) {
+    const f = load(S, 'boss', [[bp('old1', '旧公司', '旧岗')]], {
+      searchPages: [[bp('s1', '甲乙科技', '行政专员'), bp('s2', '戊己信息', '行政助理'), bp('s3', '庚辛科技', '行政主管')]],
+    });
+    const code3 = f.win.__sCode('s3');
+    f.win.__sInit(cfg({ platform: 'boss', blacklist: [{ company: '甲乙科技', job: '' }], seen: code3, seenn: 1 }));
+    eq(f.win.__sRun('搜:行政'), 'started');
+    await settle(f.win);
+    eq(f.searchInp.value, '行政');
+    eq(f.searchBtn.clicked, 1);
+    eq(f.win.__sState.tag, '搜:行政');
+    eq(f.win.__sState.why, '到底');
+    eq(f.win.__sCount().留, 1);
+    eq(f.win.__sCount().黑名单, 1);
+    eq(f.win.__sCount().看过, 1);
+    ok(!f.win.__sRows.old1, '不该把搜索前的旧列表扫进来');
+  },
+  async 'Boss 关键词搜索未生效：返回搜索失败，不扫旧列表'(S) {
+    const f = load(S, 'boss', [[bp('old1', '旧公司', '旧岗')]], { searchStuck: true });
+    f.win.__sInit(cfg({ platform: 'boss' }));
+    f.win.__sRun('搜:行政'); await settle(f.win);
+    eq(f.win.__sState.why, '搜索失败:行政');
+    eq(Object.keys(f.win.__sRows).length, 0);
+  },
+  async '智联关键词搜索：填词点击搜索并自动切最新按天数截断'(S) {
+    const oldPage = Array.from({ length: 12 }, (_, i) => zp('ZOLD' + i, at(20, '10:00'), null, '老公司' + i, '运营专员'));
+    const f = load(S, 'zhilian', [[zp('Z0', at(1, '10:00'), null, '旧公司', '旧岗')]], {
+      searchPages: [[zp('Z1', at(1, '10:00'), null, '新公司', '运营专员')], oldPage],
+    });
+    f.win.__sInit(cfg({ platform: 'zhilian', days: 7 }));
+    eq(f.win.__sRun('搜索:运营'), 'started');
+    await settle(f.win);
+    eq(f.searchInp.value, '运营');
+    eq(f.win.__sState.tag, '搜:运营');
+    ok(f.win.__sState.sorted, '智联搜索后应自动切到最新排序');
+    eq(f.win.__sState.why, '超过7天');
+    eq(f.win.__sCount().留, 1);
+    ok(!f.win.__sRows.Z0, '不该把搜索前的旧列表扫进来');
+  },
+  async '智联关键词搜索未生效：返回搜索失败，不扫旧列表'(S) {
+    const f = load(S, 'zhilian', [[zp('Z0', at(1, '10:00'), null, '旧公司', '旧岗')]], { searchStuck: true });
+    f.win.__sInit(cfg({ platform: 'zhilian', days: 7 }));
+    f.win.__sRun('搜:运营'); await settle(f.win);
+    eq(f.win.__sState.why, '搜索失败:运营');
+    eq(Object.keys(f.win.__sRows).length, 0);
+  },
+  async '智联关键词搜索没切到最新排序：直接停下不扫默认排序'(S) {
+    const f = load(S, 'zhilian', [[zp('Z0', at(1, '10:00'), null, '旧公司', '旧岗')]], {
+      searchPages: [[zp('Z1', at(1, '10:00'), null, '新公司', '运营专员')]], noSort: true,
+    });
+    f.win.__sInit(cfg({ platform: 'zhilian', days: 7 }));
+    f.win.__sRun('搜:运营'); await settle(f.win);
+    eq(f.win.__sState.why, '没切到最新排序');
+    eq(Object.keys(f.win.__sRows).length, 0);
+  },
+  '空搜索词被拒绝'(S) {
+    const { win: w } = load(S, 'boss');
+    w.__sInit(cfg({ platform: 'boss' }));
+    ok(/^bad-search/.test(w.__sRun('搜:')), '空搜索词没拦截');
+    ok(/^bad-search/.test(w.__sRun('搜索：  ')), '全角冒号空搜索词没拦截');
+  },
 };
 
 // 错误写法：[说明, 文件, 原文, 改成]。每种都必须让上面至少一条用例不过。
@@ -542,12 +621,15 @@ const MUTANTS = [
   ['关键词不分大小写没做', 'common', "  const t = String(job || '').replace(/\\s/g, '').toLowerCase();", "  const t = String(job || '').replace(/\\s/g, '');"],
   ['头行不按词计数', 'common', "c.关键词, window.__sKwText(), c.看过", "c.关键词, '', c.看过"],
   ['头行时间不是扫描开始时间（同一次扫描认不出）', 'common', "cfg.cfgv, S.start || '', k + 1", 'cfg.cfgv, new Date().toISOString(), k + 1'],
-  ['没切到最新也按天数停', 'common', "if (P.platform === 'zhilian' && S.sorted && P.oldEnough(", "if (P.platform === 'zhilian' && P.oldEnough("],
   ['重贴配置不重判', 'common', '  for (const r of Object.values(window.__sRows || {})) window.__sMark(r);\n', ''],
   ['手动停了不说没翻完', 'common', "S.why = '手动停了（没翻完）'", "S.why = '到底'"],
   ['碰到验证不停', 'boss', "    if (/验证/.test(document.title)) return '安全验证';\n", ''],
   ['智联切标签不核对选中（点了没切过去也往下扫）', 'zhilian', '    return active();\n', '    return true;\n'],
   ['Boss 切标签不核对选中（点了没切过去也往下扫）', 'boss', '    return active();\n', '    return true;\n'],
+  ['Boss 搜索不核对 URL query（点了没搜上也往下扫）', 'boss', '    return urlQ() === q;\n', '    return true;\n'],
+  ['智联搜索不核对 URL kw（点了没搜上也往下扫）', 'zhilian', '    return urlQ() === q;\n', '    return true;\n'],
+  ['智联没切到最新排序也照样往下翻', 'common', "      if (P.platform === 'zhilian' && !S.sorted) { S.why = '没切到最新排序'; return; }\n", ''],
+  ['空搜索词不拦截', 'common', "  if (/^(?:搜|搜索|search)[:：]\\s*$/i.test(String(tag || '').trim())) return 'bad-search 搜索词不能为空';\n", ''],
   ['Boss 选中标记认成包含 active 的任何 class', 'boss', '/(^|\\s)active(\\s|$)/', '/active/'],
   ['Boss 状态行也写没按最新', 'common', "  if (P.platform === 'zhilian') a.push(", '  if (true) a.push('],
   ['看过的页面不跳过', 'common', "  if (row.id && window.__sSeen && window.__sSeen.has(window.__sCode(row.id))) return '看过';\n", ''],

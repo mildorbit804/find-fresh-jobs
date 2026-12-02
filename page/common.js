@@ -168,18 +168,34 @@ window.__sTake = () => {
     rows[r.id] = r;
   }
 };
+window.__sSetInput = (el, val) => {
+  const proto = window.HTMLInputElement && window.HTMLInputElement.prototype;
+  const desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
+  if (desc && desc.set) desc.set.call(el, val);
+  else el.value = val;
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+};
+window.__sSearchKw = tag => {
+  const m = String(tag || '').trim().match(/^(?:搜|搜索|search)[:：]\s*(.+)$/i);
+  return m ? m[1].trim() : '';
+};
 window.__sRun = tag => {
   const P = window.__sP, cfg = window.__sCfg;
   if (!P || !cfg) return 'not-ready 先注入';
   if (window.__sState && window.__sState.stage !== 'done') return 'busy 上一次还没跑完';
+  if (/^(?:搜|搜索|search)[:：]\s*$/i.test(String(tag || '').trim())) return 'bad-search 搜索词不能为空';
+  const kw = window.__sSearchKw(tag);
   // start 是这次扫描的开始时间，写进头行；Python 靠它认出同一次扫描是不是已经存过
-  const S = window.__sState = { tag: tag || '当前列表', stage: 'start', why: '', sorted: false, loads: 0, t: Date.now(), start: new Date().toISOString() };
+  const S = window.__sState = { tag: kw ? '搜:' + kw : (tag || '当前列表'), stage: 'start', why: '', sorted: false, loads: 0, t: Date.now(), start: new Date().toISOString() };
   window.__sRows = {};
   (async () => {
     try {
       if (P.login() === '没登录') { S.why = '没登录'; return; }  // 没登录就停，不点标签、不翻
-      if (tag) { S.stage = 'tag'; if (!(await P.switchTag(tag))) { S.why = '找不到标签:' + tag; return; } }
+      if (kw) { S.stage = 'search'; if (!P.search || !(await P.search(kw))) { S.why = '搜索失败:' + kw; return; } }
+      else if (tag) { S.stage = 'tag'; if (!(await P.switchTag(tag))) { S.why = '找不到标签:' + tag; return; } }
       S.stage = 'sort'; S.sorted = await P.sortNewest();
+      if (P.platform === 'zhilian' && !S.sorted) { S.why = '没切到最新排序'; return; }
       S.looped = true;
       for (let k = 0; k < 200; k++) {
         S.t = Date.now();

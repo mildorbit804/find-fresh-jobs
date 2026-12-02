@@ -698,6 +698,24 @@ def t_task_set_keeps_order(mod, d):
     assert call(mod, 'task', 'set')[0] == 2
 
 
+def t_task_search_syntax(mod, d):
+    setup(mod)
+    assert call(mod, 'task', 'set', 'boss:搜:')[0] == 2, '空搜索词应被拒绝'
+    assert call(mod, 'task', 'set', 'boss:搜:a|b')[0] == 2, '带非法分隔符的搜索词应被拒绝'
+    assert call(mod, 'task', 'set', '两边:推荐')[0] == 2, '两边带普通标签应继续拒绝'
+    assert call(mod, 'task', 'set', '两边:搜:行政')[0] == 2, '未选先扫平台时「两边:搜:词」应先问'
+    call(mod, 'config', '--first', 'zhilian')
+    code, out = call(mod, 'task', 'set', '两边:搜:行政', 'boss:搜索:运营')
+    assert code == 0, out
+    assert _tasks(d) == [('zhilian', '搜:行政', 'todo'), ('boss', '搜:行政', 'todo'), ('boss', '搜:运营', 'todo')], _tasks(d)
+    assert '智联招聘 搜索「行政」' in out and 'Boss直聘 搜索「运营」' in out, out
+    code, out, kept = save_rows(mod, d, 'zhilian', [R('z1', '甲乙科技', '行政专员')], 'TS1', tag='搜:行政', why='超过7天')
+    assert code == 0 and '第 1 件 智联招聘 搜索「行政」 做完' in out, out
+    assert '搜_行政.md' in out, out
+    code, out, kept = save_rows(mod, d, 'boss', [R('b1', '丙丁商贸', '行政助理', '')], 'TS2', tag='搜:行政', why='到底')
+    assert code == 0 and '第 2 件 Boss直聘 搜索「行政」 做完' in out and '下一件：第 3 件 Boss直聘 搜索「运营」' in out, out
+
+
 def t_first_platform_asked_and_kept(mod, d):
     """先扫哪个平台：第一次问，记进配置，以后「两边」都按它排；使用者说改就改。"""
     setup(mod)
@@ -886,7 +904,7 @@ def _guide(text):
 
 GUIDE_MUST = ('### 它能做什么', '### 它不做什么', '黑名单', '推荐 7 天',
               '不打招呼、不投递', '不查看、不回复消息', '看过的', '投过的不再列', '同公司同岗位只留一条', '标题相近', '不想看的关键词',
-              '求职期望', '不按关键词搜索', '安全验证', '先跳过这个平台', '全部停下', '「继续」',
+              '求职期望', '按关键词搜索', '安全验证', '先跳过这个平台', '全部停下', '「继续」',
               '先扫', '「开始」', '「全部开始」', '开始智联', '关注清单', '2 周内活跃',
               '### 扫描时请留意', '没登录会停下', '第一次先试一个标签', '选择允许', '保持页面在前台')
 
@@ -909,14 +927,14 @@ def doc_problems(skill, readme):
     if '### 能改的设置' in g1 or '### 扫完以后可以这样对我说' in g1:
         bad.append('SKILL 新手引导里不应塞入完整设置表或口令表（应放到「问到再看」章节）')
     head = g1.split('### 它能做什么')[0]
-    if '求职期望' not in head or '不按关键词搜索' not in head:
-        bad.append('新手引导开头没先交代「先在两个平台设好求职期望」')
+    if '求职期望' not in head or '按关键词搜索' not in head:
+        bad.append('新手引导开头没先交代「先在两个平台设好求职期望」和「按关键词搜索」')
     if 'Claude in Chrome' not in head or '登录 Boss直聘、智联招聘' not in head:
         bad.append('新手引导开头没交代「准备好浏览器」：Chrome 扩展或 macOS Apple 事件授权、登录两个平台')
     if 'Antigravity' not in head or 'Codex' not in head:
         bad.append('新手引导开头没交代已实测环境与 Codex/ChatGPT 边界')
-    if '求职期望' not in readme or '不按关键词搜索' not in readme:
-        bad.append('README 没写先设好求职期望、不按关键词搜索')
+    if '求职期望' not in readme or '按关键词搜索' not in readme:
+        bad.append('README 没写先设好求职期望与支持按关键词搜索')
     support = re.search(r'## 谁能用[^\n]*\n(.*?)\n## ', readme, re.S)
     if not support or not all(k in support.group(1) for k in ('Claude Code', 'Antigravity', 'ChatGPT', 'Codex', '允许 Apple 事件中的 JavaScript')):
         bad.append('README「谁能用」缺实测环境或 ChatGPT/Codex 说明')
@@ -1424,6 +1442,48 @@ def t_seen_change_remind(mod, d):
     assert code4 == 0 and kept4 == [] and '看过的跳过 1 条' in out4, (kept4, out4)
 
 
+def t_jd_similar_save_and_review(mod, d):
+    setup(mod)
+    jd_train = '负责文旅研学课程体系搭建与线上课程研发，对接外部讲师与高校资源，制定项目执行计划并复盘转化数据，协助推广活动落地。'
+    jd_other = '负责公司日常前台接待、会议室预定、办公用品采购登记及快递收发，维护整洁有序的办公环境并协助考勤统计。'
+    # 1. 智联 save：同公司不同岗名但 JD 高度相似时标出「疑似换名重发提醒」，内容不同的岗位不误报
+    code, out, kept = save_rows(mod, d, 'zhilian', [
+        R('z1', '星河文旅科技有限公司', '培训项目运营专员', desc=jd_train),
+    ], 'J1')
+    assert code == 0 and kept == ['z1'] and '疑似换名重发' not in out, out
+    code2, out2, kept2 = save_rows(mod, d, 'zhilian', [
+        R('z2', '星河文旅科技有限公司', '课程统筹专员', desc=jd_train + '具备良好沟通协作能力。'),
+        R('z3', '星河文旅科技有限公司', '前台行政专员', desc=jd_other),
+    ], 'J2')
+    assert code2 == 0 and kept2 == ['z2', 'z3'], (kept2, out2)
+    assert '疑似换名重发（同公司 JD 高度相似，已标出提醒）' in out2, out2
+    body2 = _md(out2)
+    assert '## 疑似换名重发提醒（同公司 JD 高度相似）' in body2 and '课程统筹专员' in body2 and '培训项目运营专员' in body2, body2
+    assert '前台行政专员（★疑似换名重发）' not in body2, body2
+    # 2. Boss 列表无 JD，配置公司别名后，开页复核用 review jd 保存并跨平台命中智联旧 JD（且不影响 seenv 短码）
+    assert call(mod, 'alias', 'add', '星河文旅科技有限公司', '星河文旅')[0] == 0
+    code3, out3, kept3 = save_rows(mod, d, 'boss', [
+        R('b1', '星河文旅', '研学活动执行', ''),
+        R('b2', '星河文旅', '研学项目助理', ''),
+    ], 'J3')
+    assert code3 == 0 and kept3 == ['b1', 'b2'], (kept3, out3)
+    codes_before = mod.seen_codes('boss')
+    # --check-only 不写入 seen.json
+    c_chk, o_chk = call(mod, 'review', 'jd', '--id', 'b1', '--text', jd_train + '五险一金周末双休，办公地点交通便利。', '--check-only')
+    assert c_chk == 0 and '疑似换名重发' in o_chk and '培训项目运营专员' in o_chk and '已保存' not in o_chk, o_chk
+    seen_now = json.load(open(os.path.join(d, 'seen.json'), encoding='utf-8'))
+    assert not any(e.get('id') == 'b1' and e.get('desc') for e in seen_now), 'check-only 不该写入 desc'
+    # 正式 review jd：落盘 desc 且不改 seenv，随后另一条 Boss 换名岗也能命中 b1
+    c_jd, o_jd = call(mod, 'review', 'jd', '--id', 'b1', '--text', jd_other + '熟悉日常办公软件与档案归类整理。')
+    assert c_jd == 0 and '疑似换名重发' in o_jd and '前台行政专员' in o_jd and '已保存' in o_jd, o_jd
+    assert mod.seen_codes('boss') == codes_before, '保存 JD 摘要不该改变 seen_codes'
+    c_jd2, o_jd2 = call(mod, 'review', 'jd', '--id', 'b2', '--text', jd_other + '协助部门处理日常行政事务与档案归类整理。')
+    assert c_jd2 == 0 and '疑似换名重发' in o_jd2 and '研学活动执行' in o_jd2, o_jd2
+    # 过短文本应拒绝，防止无意义误报
+    c_short, _ = call(mod, 'review', 'jd', '--id', 'b2', '--text', '负责日常行政工作')
+    assert c_short == 2, '过短 JD 不应放行比对'
+
+
 CASES = [v for k, v in sorted(globals().items()) if k.startswith('t_')]
 
 # 错误写法：(说明, 原文, 改成)。每种都必须让上面至少一条用例不过。
@@ -1506,8 +1566,8 @@ MUTANTS = [
     ('补记看过不查编号记过没有（同一编号记好几遍）', "    new = list(rows) + [r for r in again if (platform, r['id']) not in have]", '    new = list(rows) + list(again)'),
     ('同一次扫描能存两遍', '    old = saved_before(p, head[\'time\'])\n    if old:', '    old = None\n    if old:'),
     ('任务不按交代的顺序记', '        new = [x for a in args[1:] for x in parse_task(a, first)]', '        new = sorted(x for a in args[1:] for x in parse_task(a, first))'),
-    ('「两边」不看配置固定先 Boss', "        return [(first, ALL), ('zhilian' if first == 'boss' else 'boss', ALL)]", "        return [('boss', ALL), ('zhilian', ALL)]"),
-    ('「两边」只扫当前列表', "        return [(first, ALL), ('zhilian' if first == 'boss' else 'boss', ALL)]", "        return [(first, ''), ('zhilian' if first == 'boss' else 'boss', '')]"),
+    ('「两边」不看配置固定先 Boss', "        return [(first, want), ('zhilian' if first == 'boss' else 'boss', want)]", "        return [('boss', want), ('zhilian', want)]"),
+    ('「两边」只扫当前列表', "        return [(first, want), ('zhilian' if first == 'boss' else 'boss', want)]", "        return [(first, ''), ('zhilian' if first == 'boss' else 'boss', '')]"),
     ('「开始」不认', "    if p in ('两边', 'both', '开始', '全部开始'):", "    if p in ('两边', 'both'):"),
     ('「全部开始」不认', "    if p in ('两边', 'both', '开始', '全部开始'):", "    if p in ('两边', 'both', '开始'):"),
     ('关注清单不去重', "        for c in new_c:\n            if not any(norm(c) == norm(x) for x in companies):", "        for c in new_c:\n            if True:"),
@@ -1561,6 +1621,11 @@ MUTANTS = [
      "return cfg.get('seen_change') if cfg.get('seen_change') in SEEN_CHANGE else 'off'"),
     ('换人改薪不对比招聘人', "CHANGE_KEYS = ('hr', 'salary', 'exp', 'degree')",
      "CHANGE_KEYS = ('salary', 'exp', 'degree')"),
+    ('搜索词为空不拦截', "    if not kw:\n        raise Stop('搜索词不能为空：写成 boss:搜:关键词、zhilian:搜:关键词 或 两边:搜:关键词')",
+     "    if False:\n        raise Stop('搜索词不能为空：写成 boss:搜:关键词、zhilian:搜:关键词 或 两边:搜:关键词')"),
+    ('两边搜索不展开成搜索任务而是全部标签', "        want = search_tag or ALL", "        want = ALL"),
+    ('save 不检同公司 JD 高度相似', "    meta['jd_sim'] = find_jd_similar(p, rows)", "    meta['jd_sim'] = 0"),
+    ('review jd 比对不认同公司别名规则', "                if co_eq(e.get('company'), co):", "                if e.get('company') == co:"),
 ]
 
 

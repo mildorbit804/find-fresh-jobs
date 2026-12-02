@@ -49,7 +49,9 @@ window.__sP = {
     if (/验证/.test(document.title)) return '安全验证';
     if (window.__sP.login() === '没登录') return '没登录';
     if (!/zhaopin\.com$/.test(location.hostname) || location.pathname.indexOf('/jobs') !== 0) return '离开了列表页（可能要登录或验证）:' + location.pathname;
-    if (!window.__sZSt()) return '读不到列表（可能没登录或页面改版）';
+    if (!window.__sZSt()) return document.querySelector('.job-card')
+      ? '读不到列表（页面已有岗位卡片但读不到 Vue 数据，若走 osascript 请通过 <script> 标签注入到页面主世界，否则可能页面改版）'
+      : '读不到列表（可能没登录、注入到了隔离世界或页面改版）';
     return '';
   },
   // 滚到底等列表变长；没加载出来就来回滚再等，最多 5 次
@@ -77,11 +79,30 @@ window.__sP = {
     await ssleep(2000);
     return active();
   },
+  // 关键词搜索：沿用当前城市，在搜索框填词并点击搜索，核对 URL 的 kw 参数确已变成目标词
+  search: async q => {
+    const inp = document.querySelector('input.query-sug__input');
+    const btn = document.querySelector('button.query-sug__button');
+    if (!inp || !btn) return false;
+    const urlQ = () => new URLSearchParams(location.search || '').get('kw') || '';
+    const st = window.__sZSt(), first = st && st.positionList && st.positionList[0] && st.positionList[0].number, sameQ = urlQ() === q;
+    window.__sSetInput(inp, q);
+    btn.click();
+    for (let t = 0; t < 40; t++) {
+      await ssleep(300);
+      const s = window.__sZSt(), matched = urlQ() === q;
+      if (matched && (sameQ || (s && s.positionList && s.positionList[0] && s.positionList[0].number !== first) || t >= 8)) break;
+    }
+    await ssleep(2000);
+    window.scrollTo(0, 0);
+    return urlQ() === q;
+  },
   tags: () => window.__sTagNames('.intention-tabs__text', false),
-  // 点「最新」，返回这个按钮是不是已经选中。没选中就不按天数停，翻到底。
+  // 点「最新」，返回这个按钮是不是已经选中。先短暂等待按钮渲染；没选中就停下，不按默认排序白翻。
   sortNewest: async () => {
     const vis = () => [...document.querySelectorAll('button.jobs-list-sort-placeholder__item')].find(e => e.innerText.trim() === '最新' && e.getBoundingClientRect().y > 0);
     const on = () => { const b = vis(); return !!(b && /--active/.test(b.className)); };
+    for (let w = 0; w < 10 && !vis(); w++) await ssleep(300);
     if (on()) return true;
     const b = vis(); if (!b) return false;
     const st = window.__sZSt(), first = st.positionList[0] && st.positionList[0].number;

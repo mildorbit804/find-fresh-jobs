@@ -27,7 +27,9 @@ window.__sP = {
     if (/验证/.test(document.title)) return '安全验证';
     if (window.__sP.login() === '没登录') return '没登录';
     if (location.pathname.indexOf('/web/geek/jobs') < 0) return '离开了列表页（可能要登录或验证）:' + location.pathname;
-    if (!window.__sBossVm()) return '读不到列表（可能没登录或页面改版）';
+    if (!window.__sBossVm()) return document.querySelector('.job-card-box, .job-detail-box')
+      ? '读不到列表（页面已有岗位卡片但读不到 Vue 数据，若走 osascript 请通过 <script> 标签注入到页面主世界，否则可能页面改版）'
+      : '读不到列表（可能没登录、注入到了隔离世界或页面改版）';
     return '';
   },
   // 滚到底等列表变长；没加载出来就上下抖一下再滚，最多 5 次
@@ -55,6 +57,24 @@ window.__sP = {
     await ssleep(1500);
     window.scrollTo(0, 0);
     return active();
+  },
+  // 关键词搜索：沿用当前城市，在搜索框填词并点击搜索，核对 URL 的 query 参数确已变成目标词
+  search: async q => {
+    const inp = document.querySelector('input.input[placeholder*="搜索"], .search-input-box input');
+    const btn = document.querySelector('a.search-btn');
+    if (!inp || !btn) return false;
+    const urlQ = () => new URLSearchParams(location.search || '').get('query') || '';
+    const vm0 = window.__sBossVm(), first = vm0 && vm0.jobList[0] && vm0.jobList[0].encryptJobId, sameQ = urlQ() === q;
+    window.__sSetInput(inp, q);
+    btn.click();
+    for (let t = 0; t < 40; t++) {
+      await ssleep(300);
+      const v = window.__sBossVm(), matched = urlQ() === q;
+      if (matched && (sameQ || (v && v.jobList[0] && v.jobList[0].encryptJobId !== first) || t >= 8)) break;
+    }
+    await ssleep(1500);
+    window.scrollTo(0, 0);
+    return urlQ() === q;
   },
   tags: () => window.__sTagNames('.c-expect-select a, a.expect-item', true),
   sortNewest: async () => false,
