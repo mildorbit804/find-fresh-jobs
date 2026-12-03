@@ -1,4 +1,4 @@
-# 寻找新岗位 find-fresh-jobs 1.6.0
+# 寻找新岗位 find-fresh-jobs 1.6.1
 
 给你自己的 AI 助手用的本地求职列表筛选 skill。它直接在你登录好的 Google Chrome 里往下翻 Boss直聘 和智联招聘的职位列表，自动跳过看过、投过和拉黑的岗位，按关注清单高亮后整理成 Markdown 清单。
 
@@ -133,4 +133,4 @@
 | `CHANGELOG.md` | 版本更新记录 |
 | `data/` | 本地状态、自动备份与扫描结果目录（自动生成，git 忽略） |
 
-问题反馈与建议请走 [Issues](https://github.com/mildorbit804/find-fresh-jobs/issues) 或 [Discussions](https://github.com/mildorbit804/find-fresh-jobs/discussions)。协议：[MIT](LICENSE)。
+问题反馈与建议请走 [Issues](https://github.com/mildorbit804/find-fresh-jobs/issues)、[Discussions](https://github.com/mildorbit804/find-fresh-jobs/discussions)，也可以直接到 [Threads（@mildorbit804）](https://www.threads.com/@mildorbit804) 留言。协议：[MIT](LICENSE)。
