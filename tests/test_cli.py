@@ -1484,6 +1484,70 @@ def t_jd_similar_save_and_review(mod, d):
     assert c_short == 2, '过短 JD 不应放行比对'
 
 
+def t_rename_freq_and_history(mod, d):
+    """同公司同方向 60 天内换名 ≥ 3 次：默认标出提醒，可切 skip 自动跳过并留核对表（关注公司保底提醒）；review next 输出历史轨迹。"""
+    setup(mod)
+    conf = lambda: json.load(open(os.path.join(d, 'config.json')))
+    assert mod.rename_freq_cfg(conf()) == [60, 3, 'remind']
+    c0, o0 = call(mod, 'config')
+    assert c0 == 0 and '60 天内同方向换过 3 个及以上不同岗名时标出提醒' in o0, o0
+    for bad in ('0,3,skip', '60,1,skip', '60,3,bad', 'abc'):
+        assert call(mod, 'config', '--rename-freq', bad)[0] == 2, bad
+    assert call(mod, 'config', '--rename-freq', 'skip')[0] == 0 and conf()['rename_freq'] == [60, 3, 'skip']
+    assert call(mod, 'config', '--rename-freq', 'off')[0] == 0 and mod.rename_freq_cfg(conf()) is None
+    assert call(mod, 'config', '--rename-freq', '60,3,skip')[0] == 0 and conf()['rename_freq'] == [60, 3, 'skip']
+    # 职位方向归类
+    assert mod.same_role_dir('人事主管', '人事行政专员') and mod.same_role_dir('销售行政专员', '销售行政内勤')
+    assert mod.same_role_dir('外贸单证专员', '外贸单证主管')
+    assert not mod.same_role_dir('人事行政专员', '采购总监') and not mod.same_role_dir('销售行政专员', '人事行政专员')
+    # 1. skip 模式：同方向第 1、2 个不同岗名保留（第 2 个在 7 天内自动亮黄灯预警），第 3 个跳过并在摘要露公司名；不同方向（采购总监）不误杀
+    c1, o1, k1 = save_rows(mod, d, 'zhilian', [R('r1', '博控佳业科技有限公司', '人事主管')], 'RN1')
+    c2, o2, k2 = save_rows(mod, d, 'zhilian', [R('r2', '博控佳业科技有限公司', '人事行政主管')], 'RN2')
+    assert c1 == 0 and k1 == ['r1'] and c2 == 0 and k2 == ['r2'], (o1, o2)
+    assert '老熟人/换名预警' in o2, o2
+    md2 = open(re.search(r'结果文件：(.*\.md)', o2).group(1), encoding='utf-8').read()
+    assert '## 老熟人 / 换名预警提醒' in md2 and '7天内同方向第2岗' in md2 and '★7天第2岗' in md2, md2
+    c3, o3, k3 = save_rows(mod, d, 'zhilian', [
+        R('r3', '博控佳业科技有限公司', '人事行政专员'),
+        R('r4', '博控佳业科技有限公司', '采购总监'),
+    ], 'RN3')
+    assert c3 == 0 and k3 == ['r4'], (k3, o3)
+    assert '反复换名老岗跳过 1 条（60 天内同方向换名达 3 次及以上）' in o3, o3
+    md3 = open(re.search(r'结果文件：(.*\.md)', o3).group(1), encoding='utf-8').read()
+    assert '## 反复换名老岗跳过的' in md3 and '人事行政专员' in md3 and '人事主管' in md3 and '人事行政主管' in md3, md3
+    # 1b. 已投同方向跨平台换名（如智联已投销售行政专员 → Boss 出现销售行政内勤）直接标「★已投同方向」
+    assert call(mod, 'applied', 'add', '威派格', '销售行政专员', '--platform', 'zhilian', '--date', '2026-12-03')[0] == 0
+    ca, oa, ka = save_rows(mod, d, 'boss', [R('a1', '威派格', '销售行政内勤', '')], 'RNA')
+    assert ca == 0 and ka == ['a1'] and '老熟人/换名预警' in oa, (ka, oa)
+    mda = open(re.search(r'结果文件：(.*\.md)', oa).group(1), encoding='utf-8').read()
+    assert '★已投同方向' in mda and '销售行政专员（智联招聘）(12-03)' in mda, mda
+    # 1c. 历史曾排除 ≥ 1 次与曾推荐未投（pass/wait_user/本次不投）：再次出现同公司岗位时亮黄灯提醒
+    assert call(mod, 'review', 'mark', '--id', 'r1', '--status', 'exclude', '--reason', '硬要求统招本科')[0] == 0
+    assert call(mod, 'review', 'mark', '--id', 'r4', '--status', 'pass', '--reason', '合格推荐')[0] == 0
+    ce, oe, ke = save_rows(mod, d, 'zhilian', [R('r_fin', '博控佳业科技有限公司', '财务专员')], 'RNE')
+    assert ce == 0 and ke == ['r_fin'] and '老熟人/换名预警' in oe, (ke, oe)
+    mde = open(re.search(r'结果文件：(.*\.md)', oe).group(1), encoding='utf-8').read()
+    assert '★曾推未投/曾排1次' in mde and '曾推荐未投：采购总监' in mde and '硬要求统招本科' in mde, mde
+    # 2. 关注公司保底提醒：即使在 skip 模式也不跳过，降级为提醒
+    assert call(mod, 'watch', 'add', '--company', '星辰科技')[0] == 0
+    assert save_rows(mod, d, 'boss', [R('w1', '星辰科技', '销售助理', '')], 'RN4')[2] == ['w1']
+    assert save_rows(mod, d, 'boss', [R('w2', '星辰科技', '销售内勤', '')], 'RN5')[2] == ['w2']
+    cw, ow, kw = save_rows(mod, d, 'boss', [R('w3', '星辰科技', '销售行政专员', '')], 'RN6')
+    assert cw == 0 and kw == ['w3'] and '近期反复换名挂岗（已标出提醒）' in ow, (kw, ow)
+    mdw = open(re.search(r'结果文件：(.*\.md)', ow).group(1), encoding='utf-8').read()
+    assert '## 反复换名挂岗提醒（同公司同方向多轮换名）' in mdw and '关注公司保底提醒' in mdw, mdw
+    # 3. 切到 remind 模式：普通公司也不跳过，而是置顶提醒
+    assert call(mod, 'config', '--rename-freq', 'remind')[0] == 0
+    cr, or_, kr = save_rows(mod, d, 'zhilian', [R('r5', '博控佳业科技有限公司', '人事招聘专员')], 'RN7')
+    assert cr == 0 and kr == ['r5'] and '近期反复换名挂岗（已标出提醒）' in or_, (kr, or_)
+    mdr = open(re.search(r'结果文件：(.*\.md)', or_).group(1), encoding='utf-8').read()
+    assert '## 反复换名挂岗提醒（同公司同方向多轮换名）' in mdr and '★60天换名' in mdr, mdr
+    # 4. review next 自动输出历史轨迹（含历史见过的岗名、排除记录和公司备忘）
+    assert call(mod, 'company', 'save', '--json', json.dumps({'company': '博控佳业科技有限公司', 'note': '多次挂人事岗卡统招本科'}, ensure_ascii=False))[0] == 0
+    cn, on = call(mod, 'review', 'next', '--platform', 'zhilian')
+    assert cn == 0 and '历史轨迹：' in on and '历史曾排除 1 次' in on and '硬要求统招本科' in on and '多次挂人事岗卡统招本科' in on, on
+
+
 CASES = [v for k, v in sorted(globals().items()) if k.startswith('t_')]
 
 # 错误写法：(说明, 原文, 改成)。每种都必须让上面至少一条用例不过。
@@ -1626,6 +1690,11 @@ MUTANTS = [
     ('两边搜索不展开成搜索任务而是全部标签', "        want = search_tag or ALL", "        want = ALL"),
     ('save 不检同公司 JD 高度相似', "    meta['jd_sim'] = find_jd_similar(p, rows)", "    meta['jd_sim'] = 0"),
     ('review jd 比对不认同公司别名规则', "                if co_eq(e.get('company'), co):", "                if e.get('company') == co:"),
+    ('反复换名默认不走 60,3,remind', "    return list(RENAME_FREQ_DEFAULT)", "    return None"),
+    ('反复换名不区分职位方向（不同方向也被跳过）', "        if not same_role_dir(r.get('job'), e.get('job')):\n            continue", "        if False:\n            continue"),
+    ('关注公司保底提醒失效（关注公司也被反复换名跳过）', "                if rfq[2] == 'skip' and not is_watched:", "                if rfq[2] == 'skip':"),
+    ('review next 不输出同公司历史轨迹', "                hist = _company_history_line(x.get('company'), x.get('job'), seen_data, batches, companies)", "                hist = ''"),
+    ('save 不检老熟人/7天第2岗/已投同方向预警', "    meta['familiar'] = find_familiar(p, rows, seen_data)", "    meta['familiar'] = 0"),
 ]
 
 

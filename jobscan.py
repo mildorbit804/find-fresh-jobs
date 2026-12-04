@@ -12,6 +12,7 @@
   python3 jobscan.py config --refresh latest|first    智联凌晨刷新的岗位：latest=按刷新时间算（默认，防误伤），first=改按首次发布算
   python3 jobscan.py config --freq 14,3|off          智联高频刷新老岗：14 天内观测到刷新达 3 次及以上跳过（默认 14,3；可调如 14,5 或 off）
   python3 jobscan.py config --boss-freq 14,3|off     Boss 高频换号老岗：14 天内换新编号达 3 次及以上且 HR/薪资未变跳过（默认 14,3；可调或 off）
+  python3 jobscan.py config --rename-freq 60,3,remind|skip|off   同公司同方向反复换名挂岗：60 天内换过 3 个及以上不同岗名时标出提醒或自动跳过（默认 60,3,remind；可改 skip 或 off）
   python3 jobscan.py config --seen-change on|off     同公司同岗位重发时若招聘人/薪资/经验/学历变动，放行并标出差异（默认 on；可关 off）
   python3 jobscan.py config --reappear 365|off        看过记录久别重逢：连续 365 天未见再重现时放行提醒（默认 365；始终跳过为 off）
   python3 jobscan.py config --old 30,365|off          智联首次发布超过 30 天、不超过 365 天的算老岗位跳过（off=不按首次发布筛，默认）
@@ -85,6 +86,9 @@ ASK_FIRST = ('先扫哪个平台没选：先问使用者「两边都扫的时候
 REFRESH = {'latest': '凌晨自动刷新的也按刷新时间算天数（默认）', 'first': '凌晨自动刷新的改按首次发布时间算天数'}
 FREQ_DEFAULT = (14, 3)
 BOSS_FREQ_DEFAULT = (14, 3)
+RENAME_FREQ_DEFAULT = (60, 3, 'remind')
+RENAME_EARLY_DAYS = 7
+RENAME_MODE_ALIAS = {'skip': 'skip', '跳过': 'skip', 'remind': 'remind', '提醒': 'remind'}
 REAPPEAR_DEFAULT = 365
 SEEN_CHANGE = {'on': '同公司同岗位重发时若招聘人/薪资/经验/学历变动，放行并标出差异提醒',
                'off': '同公司同岗位重发时不对比变动，始终按看过跳过'}
@@ -233,6 +237,50 @@ def job_key(s):
     return ''.join(sorted(n)) if len(n) >= 2 else ''
 
 
+# 职位方向归类：用于识别同一家公司把同一类职位反复换名挂岗（如「人事主管」→「人事行政专员」、「销售行政专员」→「销售行政内勤」）。
+# 复合词优先匹配（如「销售行政」归入销售支持，不误归人事行政）；未命中预置方向时退回「去掉职级词后的词根」比对。
+ROLE_FAMILIES = (
+    ('销售支持', ('销售助理', '销售内勤', '销售行政', '销售管理', '销售支持', '销售跟单', '商务助理', '商务内勤', '业务助理', '业务内勤', '跟单')),
+    ('人事行政', ('人事', '人力', '招聘', 'hrbp', 'hr', '薪酬', '绩效', '员工关系', '行政', '前台', '总务', '后勤', '办公室')),
+    ('财务会计', ('财务', '会计', '出纳', '审计', '税务', '成本', '总账')),
+    ('采购供应链', ('采购', '供应链', '物控', 'pmc', '招采', '买手')),
+    ('运营策划', ('运营', '策划', '新媒体', '社群', '推广', '文案', '内容')),
+    ('客服售后', ('客服', '售后', '客户服务', '客诉')),
+    ('市场品牌', ('市场', '品牌', '公关', '媒介', '会展')),
+    ('法务合规', ('法务', '合规', '风控', '知识产权')),
+    ('研发技术', ('前端', '后端', '全栈', 'java', 'python', 'golang', '测试', '运维', '算法', '嵌入式', '硬件', '软件开发', '工程师')),
+    ('产品设计', ('产品经理', '产品助理', 'ui', 'ux', '交互', '平面设计', '视觉设计', '美工')),
+)
+ROLE_RANK_RE = re.compile(r'(高级|资深|初级|中级|实习生|实习|见习|储备|管培生|副|首席|执行|助理|专员|主管|经理|总监|文员|内勤|负责人|顾问|代表|岗|人员|员工|\d+[kK万]?)')
+
+
+def job_role_family(s):
+    n = job_norm(s)
+    if not n:
+        return ''
+    for fam, kws in ROLE_FAMILIES:
+        if any(k in n for k in kws):
+            return fam
+    return ''
+
+
+def job_stem(s):
+    n = job_norm(s)
+    st = ROLE_RANK_RE.sub('', n)
+    return st if len(st) >= 2 else ''
+
+
+def same_role_dir(a, b):
+    """两个岗位是否属于同一职位方向（用于同公司换名重挂与相近标题识别）。"""
+    fa, fb = job_role_family(a), job_role_family(b)
+    if fa and fb:
+        return fa == fb
+    if fa or fb:
+        return False
+    sa, sb = job_stem(a), job_stem(b)
+    return bool(sa and sb and (sa == sb or sa in sb or sb in sa))
+
+
 class Index:
     """投过的、看过的、这次已经留下的：按平台岗位编号找，或按同公司同岗位找。"""
 
@@ -353,6 +401,20 @@ def cmd_config(args):
                 if not m or not (1 <= int(m.group(1)) <= 365 and 2 <= int(m.group(2)) <= 100):
                     raise Stop('Boss 高频换号规则要写成「天数,次数」（如 14,3 或 14,5，天数 1-365、次数至少 2），或 off，收到：' + args[i + 1])
                 cfg['boss_freq'] = [int(m.group(1)), int(m.group(2))]
+        elif args[i] == '--rename-freq' and i + 1 < len(args):
+            v = args[i + 1].strip().lower().replace('，', ',')
+            if v in ('off', '关闭', '关'):
+                cfg['rename_freq'] = 'off'
+            elif v in RENAME_MODE_ALIAS:
+                cur = rename_freq_cfg(cfg) or list(RENAME_FREQ_DEFAULT)
+                cfg['rename_freq'] = [cur[0], cur[1], RENAME_MODE_ALIAS[v]]
+            else:
+                m = re.fullmatch(r'(\d+),(\d+)(?:,([^,]+))?', v)
+                mode = RENAME_MODE_ALIAS.get(m.group(3), '') if (m and m.group(3)) else (
+                    (rename_freq_cfg(cfg) or list(RENAME_FREQ_DEFAULT))[2] if m else '')
+                if not m or not (1 <= int(m.group(1)) <= 365 and 2 <= int(m.group(2)) <= 100) or not mode:
+                    raise Stop('反复换名规则要写成「天数,次数,skip|remind」（如 60,3,skip 或 60,3,remind）、单独 skip/remind 或 off，收到：' + args[i + 1])
+                cfg['rename_freq'] = [int(m.group(1)), int(m.group(2)), mode]
         elif args[i] == '--seen-change' and i + 1 < len(args):
             v = SEEN_CHANGE_ALIAS.get(args[i + 1].strip().lower())
             if not v:
@@ -387,6 +449,13 @@ def cmd_config(args):
     print('Boss 高频换号过滤：' + (
         '%d 天内换号达 %d 次及以上且 HR/薪资未变跳过%s' % (bfq[0], bfq[1], '' if isinstance(cfg.get('boss_freq'), list) else '（未另改，按默认）')
         if bfq else '不按换号次数筛'))
+    rfq = rename_freq_cfg(cfg)
+    print('同公司同方向反复换名处理：' + (
+        '%d 天内同方向换过 %d 个及以上不同岗名时%s%s' % (
+            rfq[0], rfq[1],
+            '自动跳过（关注公司除外）' if rfq[2] == 'skip' else '标出提醒',
+            '' if isinstance(cfg.get('rename_freq'), list) else '（未另改，按默认）')
+        if rfq else '不按换名次数处理'))
     print('智联老岗位：' + ('首次发布超过 %d 天、不超过 %d 天的跳过' % tuple(cfg['old']) if cfg.get('old') else '不按首次发布筛'))
     rp = reappear_days(cfg)
     print('看过记录久别重逢：' + (
@@ -999,6 +1068,16 @@ def boss_freq_cfg(cfg):
     return list(BOSS_FREQ_DEFAULT)
 
 
+def rename_freq_cfg(cfg):
+    v = cfg.get('rename_freq')
+    if v == 'off':
+        return None
+    if (isinstance(v, list) and len(v) == 3 and isinstance(v[0], int) and isinstance(v[1], int)
+            and v[0] >= 1 and v[1] >= 2 and v[2] in ('skip', 'remind')):
+        return list(v)
+    return list(RENAME_FREQ_DEFAULT)
+
+
 def seen_change_cfg(cfg):
     return cfg.get('seen_change') if cfg.get('seen_change') in SEEN_CHANGE else 'on'
 
@@ -1564,6 +1643,7 @@ def cmd_save(args):
     meta['refresh'], meta['oldr'] = want['refresh'], want['old']
     meta['freqr'] = freq_cfg(cfg_now) if p == 'zhilian' else None
     meta['boss_freqr'] = boss_freq_cfg(cfg_now) if p == 'boss' else None
+    meta['rename_freqr'] = rename_freq_cfg(cfg_now)
     meta['reappear_days'] = reappear_days(cfg_now)
     # 这个平台还没有看过的记录（第一次扫，或清空过）：一个标签就会列出几百条，报告按岗位名归类给个数
     seen_data = [dict(e) for e in load('seen.json', [])]
@@ -1573,12 +1653,15 @@ def cmd_save(args):
     meta['kept'] = len(rows)
     meta['reappeared'] = sum(1 for r in rows if r.get('reappeared'))
     meta['changed'] = sum(1 for r in rows if r.get('changed'))
+    meta['rename_warn'] = sum(1 for r in rows if r.get('rename_warn'))
+    meta['familiar'] = find_familiar(p, rows, seen_data)
     meta['near'] = find_near(p, rows)
     meta['jd_sim'] = find_jd_similar(p, rows)
     meta['watch'] = find_watch(rows, cfg_now)
     for why, k in (('投过', 'applied'), ('看过', 'seen'), ('重复', 'dup'), ('高频刷新', 'freq')):
         meta[k] = sum(1 for r in skipped if r['why'] == why)
     meta['boss_freq'] = sum(1 for r in skipped if r['why'] == '高频换号')
+    meta['rename_freq'] = sum(1 for r in skipped if r['why'] == '反复换名')
     meta['seen'] += int(head['seen'])  # 页面按编号先跳过的看过的
     if meta['first'] and len(rows) > LIST_MAX:
         meta['groups'] = title_groups(rows)
@@ -1597,6 +1680,7 @@ def cmd_save(args):
     remember_seen(p, rows, [r for r in skipped if r['why'] == '看过'], seen_hits=seen_hits,
                   freq_hits=[r for r in skipped if r['why'] == '高频刷新'])
     _remember_boss_swaps(p, [r for r in skipped if r['why'] == '高频换号'])
+    _remember_rename_skips(p, [r for r in skipped if r['why'] == '反复换名'])
     print(summary(meta))
     if meta.get('groups'):
         print(groups_text(meta['groups'], len(rows)))
@@ -1700,14 +1784,43 @@ def _apply_seen_hits(platform, seen_data, seen_hits, cfg):
                 e['publishes'] = _merge_publishes(e.get('publishes'), [ts])
 
 
+def _recent_co_renames(seen_data, r, days, today_date):
+    """统计同一家公司同一职位方向在近 days 天内历史看过记录中的不同岗名（含本次）。返回 (总不同岗名数, [(日期, 岗名), ...])。"""
+    rk = job_key(r.get('job'))
+    c = co_norm(r.get('company'))
+    if not rk or len(c) < 2:
+        return 1, []
+    by_key = {}
+    for e in seen_data:
+        if not co_eq_n(co_norm(e.get('company')), c):
+            continue
+        ek = job_key(e.get('job'))
+        if not ek or ek == rk:
+            continue
+        if not same_role_dir(r.get('job'), e.get('job')):
+            continue
+        ds = _last_seen_str(e)
+        d = _parse_day(ds)
+        if d is None or (today_date - d).days > days:
+            continue
+        prev = by_key.get(ek)
+        if prev is None or ds > prev[0]:
+            by_key[ek] = (ds, e.get('job') or '')
+    prior = sorted(by_key.values(), key=lambda x: (x[0], x[1]))
+    return len(prior) + 1, prior
+
+
 def sift(platform, rows, seen_data=None):
-    """页面留下的岗位，再按投过、高频刷新、看过、这次重复筛一遍。返回 (留下的, 跳过的)。"""
+    """页面留下的岗位，再按投过、高频刷新、看过、这次重复、反复换名筛一遍。返回 (留下的, 跳过的)。"""
     cfg = load('config.json', {})
     applied = Index(load('applied.json', []))
-    seen = Index(seen_data if seen_data is not None else load('seen.json', []))
+    seen_list = seen_data if seen_data is not None else load('seen.json', [])
+    seen = Index(seen_list)
     kept = Index()
     fq = freq_cfg(cfg) if platform == 'zhilian' else None
     bfq = boss_freq_cfg(cfg) if platform == 'boss' else None
+    rfq = rename_freq_cfg(cfg)
+    watch_cos, _ = _watch_items(cfg)
     sc = seen_change_cfg(cfg)
     reappear = reappear_days(cfg)
     today_date = datetime.date.today()
@@ -1751,6 +1864,18 @@ def sift(platform, rows, seen_data=None):
             skipped.append(dict(r, why='重复', hit='%s / %s%s' % (e['company'], e['job'], '（%s）' % e['date'] if e.get('date') else ''),
                                 diff=verdict(*compare(r, e))))
             continue
+        if rfq:
+            total_cnt, prior = _recent_co_renames(seen_list, r, rfq[0], today_date)
+            if total_cnt >= rfq[1]:
+                hist_s = '、'.join('%s(%s)' % (jb, dt[5:] if len(dt) == 10 else dt) for dt, jb in prior[-5:])
+                is_watched = any(co_eq(r.get('company'), wc) for wc in watch_cos)
+                if rfq[2] == 'skip' and not is_watched:
+                    skipped.append(dict(r, why='反复换名',
+                                        hit='%d 天内同方向换名达 %d 次' % (rfq[0], total_cnt),
+                                        diff=hist_s))
+                    continue
+                r = dict(r, rename_warn={'days': rfq[0], 'count': total_cnt, 'hist': hist_s,
+                                         'watched_bypass': bool(is_watched and rfq[2] == 'skip')})
         keep.append(r)
         kept.add(dict(r, platform=platform))
     return keep, skipped
@@ -1760,6 +1885,12 @@ def _remember_boss_swaps(platform, boss_freq_hits):
     """将被判为 Boss 高频换号的编号也记入 seen.json，便于后续页面短码先跳过与继续累计。"""
     if boss_freq_hits:
         remember_seen(platform, [], again=boss_freq_hits)
+
+
+def _remember_rename_skips(platform, rename_hits):
+    """将被判为同公司反复换名跳过的编号也记入 seen.json，便于后续页面短码先跳过与继续累计。"""
+    if rename_hits:
+        remember_seen(platform, [], again=rename_hits)
 
 
 def remember_seen(platform, rows, again=(), seen_hits=(), freq_hits=()):
@@ -1954,6 +2085,69 @@ def find_jd_similar(platform, rows):
     return n
 
 
+def find_familiar(platform, rows, seen_data):
+    """老熟人 / 换名预警（只提醒不跳过）：命中已投同方向、7 天内同方向第 2 个不同岗名、或历史曾被排除 ≥ 1 次时记入 r['familiar']。"""
+    applied_list = load('applied.json', [])
+    rev_batches = load('review.json', {'batches': []}).get('batches', [])
+    today_date = datetime.date.today()
+    n = 0
+    for r in rows:
+        c = co_norm(r.get('company'))
+        rk = job_key(r.get('job'))
+        if len(c) < 2:
+            continue
+        tags, tips = [], []
+        # 1. 已投同方向换名（跨平台）
+        app_hits = []
+        for e in reversed(applied_list):
+            if co_eq_n(co_norm(e.get('company')), c) and job_key(e.get('job')) != rk and same_role_dir(r.get('job'), e.get('job')):
+                ep = e.get('platform')
+                ps = ('（%s）' % PLATFORMS[ep]) if (ep and ep != platform and ep in PLATFORMS) else ''
+                dt = e.get('date') or ''
+                app_hits.append('%s%s%s' % (e.get('job') or '', ps, ('(%s)' % dt[5:]) if len(dt) == 10 else (f'({dt})' if dt else '')))
+                if len(app_hits) >= 2:
+                    break
+        if app_hits:
+            tags.append('已投同方向')
+            tips.append('已投同方向：' + '、'.join(app_hits))
+        # 2. 7 天内同方向换到第 2 个不同岗名（未触发 rename_warn 时单标）
+        if not r.get('rename_warn'):
+            cnt7, prior7 = _recent_co_renames(seen_data, r, RENAME_EARLY_DAYS, today_date)
+            if cnt7 >= 2:
+                hist7 = '、'.join('%s(%s)' % (jb, dt[5:] if len(dt) == 10 else dt) for dt, jb in prior7[-3:])
+                tags.append('%d天第%d岗' % (RENAME_EARLY_DAYS, cnt7))
+                tips.append('%d天内同方向第%d岗：%s' % (RENAME_EARLY_DAYS, cnt7, hist7))
+        # 3. 曾推荐未投（pass / wait_user，或明确标过「本次不投」）与历史规则排除
+        unapplied, excl = [], []
+        for b in rev_batches:
+            for x in b.get('items', []):
+                if not co_eq_n(co_norm(x.get('company')), c):
+                    continue
+                st = x.get('status')
+                rsn = str(x.get('reason') or '')
+                dt = x.get('updated') or b.get('date') or ''
+                jb = x.get('job') or ''
+                if st in ('pass', 'wait_user') or (st in ('exclude', 'excluded') and '不投' in rsn):
+                    unapplied.append((dt, jb, rsn))
+                elif st in ('exclude', 'excluded'):
+                    excl.append((dt, jb, rsn))
+        if unapplied:
+            unapplied.sort(key=lambda t: t[0], reverse=True)
+            dt, jb, _ = unapplied[0]
+            tags.append('曾推未投')
+            tips.append('曾推荐未投：%s(%s)' % (jb, dt[5:] if len(dt) == 10 else dt))
+        if excl:
+            excl.sort(key=lambda t: t[0], reverse=True)
+            dt, jb, rsn = excl[0]
+            tags.append('曾排%d次' % len(excl))
+            tips.append('历史曾排除%d次（最近 %s %s%s）' % (
+                len(excl), dt[5:] if len(dt) == 10 else dt, jb, ('：' + rsn[:35]) if rsn else ''))
+        if tags:
+            r['familiar'] = {'tag': '★' + '/'.join(tags), 'tip': '；'.join(tips)}
+            n += 1
+    return n
+
+
 def find_watch(rows, cfg):
     """用关注清单匹配留下的岗位（仅高亮提醒，不筛选）。返回命中的条数。"""
     companies, words = _watch_items(cfg)
@@ -1989,12 +2183,19 @@ def summary(m):
     if m.get('boss_freq'):
         bfq = m.get('boss_freqr') or list(BOSS_FREQ_DEFAULT)
         s += '，高频换号老岗跳过 %d 条（%d 天内换号达 %d 次及以上且 HR/薪资未变）' % (m['boss_freq'], bfq[0], bfq[1])
+    if m.get('rename_freq'):
+        rfq = m.get('rename_freqr') or list(RENAME_FREQ_DEFAULT)
+        s += '，反复换名老岗跳过 %d 条（%d 天内同方向换名达 %d 次及以上）' % (m['rename_freq'], rfq[0], rfq[1])
     if m.get('reappeared'):
         s += '。其中 %d 条是你 %d 天前看过、消失很久又重新出现的（已标出提醒）' % (m['reappeared'], m.get('reappear_days') or REAPPEAR_DEFAULT)
     if m.get('changed'):
         s += '。其中 %d 条同公司同岗位重发时招聘人或薪资/要求有变动（已标出差异提醒）' % m['changed']
     if m.get('jd_sim'):
         s += '。其中 %d 条疑似换名重发（同公司 JD 高度相似，已标出提醒）' % m['jd_sim']
+    if m.get('rename_warn'):
+        s += '。其中 %d 条同公司同方向近期反复换名挂岗（已标出提醒）' % m['rename_warn']
+    if m.get('familiar'):
+        s += '。其中 %d 条命中老熟人/换名预警（已投同方向、%d 天内同方向第 2 岗、曾推荐未投或历史曾排除，已标出提醒）' % (m['familiar'], RENAME_EARLY_DAYS)
     if m.get('watch'):
         s += '。特别留意命中 %d 条，已列在清单最前面' % m['watch']
     if m.get('near'):
@@ -2064,6 +2265,32 @@ def render_md(m, rows, blocked, skipped=()):
                 i, cell(r['company']), cell(r['job']), cell(r.get('location') or '—'),
                 cell(r['salary']), cell(pub), cell(tip), r['link']))
         out.append('')
+    rw_rows = [(i, r) for i, r in enumerate(rows, 1) if r.get('rename_warn')]
+    if rw_rows:
+        out += ['', '## 反复换名挂岗提醒（同公司同方向多轮换名）', '', '| # | 公司 | 岗位 | 地点 | 薪资 | 发布时间 | 近期换名记录 | 链接 |', '|---|---|---|---|---|---|---|---|']
+        for i, r in rw_rows:
+            pub = r['published'] or ('不显示' if p == 'boss' else '不明')
+            if r.get('note'):
+                pub += '（' + r['note'] + '）'
+            rw = r['rename_warn']
+            prefix = '关注公司保底提醒｜' if rw.get('watched_bypass') else ''
+            tip = '%s%d 天内同方向已换名 %d 次：%s' % (prefix, rw['days'], rw['count'], rw['hist'])
+            out.append('| %d | %s | %s | %s | %s | %s | %s | [打开](%s) |' % (
+                i, cell(r['company']), cell(r['job']), cell(r.get('location') or '—'),
+                cell(r['salary']), cell(pub), cell(tip), r['link']))
+        out.append('')
+    fam_rows = [(i, r) for i, r in enumerate(rows, 1) if r.get('familiar')]
+    if fam_rows:
+        out += ['', '## 老熟人 / 换名预警提醒（已投同方向 · %d天第2岗 · 曾推未投 · 历史曾排除）' % RENAME_EARLY_DAYS, '',
+                '| # | 公司 | 岗位 | 地点 | 薪资 | 发布时间 | 预警说明 | 链接 |', '|---|---|---|---|---|---|---|---|']
+        for i, r in fam_rows:
+            pub = r['published'] or ('不显示' if p == 'boss' else '不明')
+            if r.get('note'):
+                pub += '（' + r['note'] + '）'
+            out.append('| %d | %s | %s | %s | %s | %s | %s | [打开](%s) |' % (
+                i, cell(r['company']), cell(r['job']), cell(r.get('location') or '—'),
+                cell(r['salary']), cell(pub), cell(r['familiar']['tip']), r['link']))
+        out.append('')
     out += ['| # | 公司 | 岗位 | 地点 | 薪资 | 发布时间 | 链接 |', '|---|---|---|---|---|---|---|']
     for i, r in enumerate(rows, 1):
         pub = r['published'] or ('不显示' if p == 'boss' else '不明')
@@ -2072,7 +2299,9 @@ def render_md(m, rows, blocked, skipped=()):
         ra_mark = '（★时隔 %d 天重现）' % r['reappeared']['gap'] if r.get('reappeared') else ''
         ch_mark = '（★条件变动：%s）' % r['changed']['diff'] if r.get('changed') else ''
         jd_mark = '（★疑似换名重发）' if r.get('jd_sim') else ''
-        job = r['job'] + ('（★留意：' + '、'.join(r['watch']) + '）' if r.get('watch') else '') + ra_mark + ch_mark + jd_mark + ('（有相近的，见下表）' if r.get('near') else '')
+        rw_mark = '（★%d天换名%d次）' % (r['rename_warn']['days'], r['rename_warn']['count']) if r.get('rename_warn') else ''
+        fam_mark = '（%s）' % r['familiar']['tag'] if r.get('familiar') else ''
+        job = r['job'] + ('（★留意：' + '、'.join(r['watch']) + '）' if r.get('watch') else '') + ra_mark + ch_mark + jd_mark + rw_mark + fam_mark + ('（有相近的，见下表）' if r.get('near') else '')
         out.append('| %d | %s | %s | %s | %s | %s | [打开](%s) |' % (i, cell(r['company']), cell(job), cell(r.get('location') or '—'),
                                                          cell(r['salary']), cell(pub), r['link']))
     near = [(i, r, x) for i, r in enumerate(rows, 1) for x in r.get('near', [])]
@@ -2104,6 +2333,12 @@ def render_md(m, rows, blocked, skipped=()):
         out += ['| %s | %s | %s | %s | %s | %s |' % (
             cell(r['company']), cell(r['job']), cell(r.get('location') or '—'), cell(r['salary']),
             cell(r['hit']), cell(r.get('diff') or '—')) for r in boss_freq_rows]
+    rename_rows = [r for r in skipped if r['why'] == '反复换名']
+    if rename_rows:
+        out += ['', '## 反复换名老岗跳过的', '', '| 公司 | 岗位 | 地点 | 薪资 | 命中规则 | 近期换过的岗名与日期 |', '|---|---|---|---|---|---|']
+        out += ['| %s | %s | %s | %s | %s | %s |' % (
+            cell(r['company']), cell(r['job']), cell(r.get('location') or '—'), cell(r['salary']),
+            cell(r['hit']), cell(r.get('diff') or '—')) for r in rename_rows]
     return '\n'.join(out) + '\n'
 
 
@@ -2421,6 +2656,64 @@ def _review_register(platform, tag, result_path, rows):
     dump('review.json', rev)
 
 
+def _company_history_line(company, current_job, seen_data, rev_batches, companies):
+    """汇总一家公司的历史出现与排除轨迹，供 review next 直接展示，防复核时只看单条忘历史。"""
+    c = co_norm(company)
+    rk = job_key(current_job)
+    if len(c) < 2:
+        return ''
+    today_date = datetime.date.today()
+    other_jobs = {}
+    for e in seen_data:
+        if not co_eq_n(co_norm(e.get('company')), c):
+            continue
+        ek = job_key(e.get('job'))
+        if not ek or ek == rk:
+            continue
+        ds = _last_seen_str(e)
+        d = _parse_day(ds)
+        if d is not None and (today_date - d).days > 90:
+            continue
+        prev = other_jobs.get(ek)
+        if prev is None or ds > prev[0]:
+            other_jobs[ek] = (ds, e.get('job') or '')
+    unapplied, excl = [], []
+    for b in rev_batches:
+        for x in b.get('items', []):
+            if not co_eq_n(co_norm(x.get('company')), c):
+                continue
+            st = x.get('status')
+            rsn = str(x.get('reason') or '')
+            dt = x.get('updated') or b.get('date') or ''
+            jb = x.get('job') or ''
+            if st in ('pass', 'wait_user') or (st in ('exclude', 'excluded') and '不投' in rsn):
+                unapplied.append((dt, jb, rsn))
+            elif st in ('exclude', 'excluded'):
+                excl.append((dt, jb, rsn))
+    memo = next((m for m in reversed(companies) if co_eq_n(co_norm(m.get('company')), c)), None)
+    parts = []
+    if other_jobs:
+        ordered = sorted(other_jobs.values(), key=lambda t: t[0], reverse=True)
+        names = '、'.join('%s(%s)' % (jb, dt[5:] if len(dt) == 10 else dt) for dt, jb in ordered[:4])
+        if len(ordered) > 4:
+            names += '等'
+        parts.append('近90天还见过 %d 岗：%s' % (len(ordered), names))
+    if unapplied:
+        unapplied.sort(key=lambda t: t[0], reverse=True)
+        dt, jb, _ = unapplied[0]
+        parts.append('曾推荐未投：%s(%s)' % (jb, dt[5:] if len(dt) == 10 else dt))
+    if excl:
+        excl.sort(key=lambda t: t[0], reverse=True)
+        dt, jb, rsn = excl[0]
+        rsn_s = ('：%s' % rsn[:40]) if rsn else ''
+        parts.append('历史曾排除 %d 次（最近 %s %s%s）' % (len(excl), dt[5:] if len(dt) == 10 else dt, jb, rsn_s))
+    if memo:
+        note = str(memo.get('note') or '').strip()
+        if note:
+            parts.append('公司备忘(%s)：%s' % (memo.get('checked_at') or '已核', note[:50]))
+    return '｜'.join(parts)
+
+
 def _review_pending_batches(rev=None):
     rev = rev if rev is not None else load('review.json', {'batches': []})
     return [b for b in rev.get('batches', []) if any(x.get('status') == 'pending' for x in b.get('items', []))]
@@ -2469,11 +2762,16 @@ def cmd_review(args):
             print('没有待复核或待定的岗位')
             return 0
         if rows_out:
+            seen_data = load('seen.json', [])
+            companies = load('companies.json', [])
             print('待复核岗位（共 %d 条，本次显示前 %d 条）：' % (len(rows_out), min(limit, len(rows_out))))
             for p, src, x in rows_out[:limit]:
                 print('- #%d [%s] %s / %s | %s | %s | %s | 来源：%s' % (
                     x.get('seq', 0), x.get('id') or p, x.get('company'), x.get('job'),
                     x.get('salary') or '—', x.get('location') or '—', x.get('link') or '—', src))
+                hist = _company_history_line(x.get('company'), x.get('job'), seen_data, batches, companies)
+                if hist:
+                    print('  ↳ 历史轨迹：' + hist)
         if wait_out:
             print('另有待定岗位（%d 条，如待手机 App 核双休/待查注册资本）：' % len(wait_out))
             for src, x in wait_out[:10]:
