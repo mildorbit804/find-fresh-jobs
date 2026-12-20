@@ -1,6 +1,6 @@
 ---
 name: find-fresh-jobs
-description: 寻找新岗位，适用于 Claude Code（配 Claude in Chrome 扩展）及 macOS 下已开启 Chrome AppleScript 授权的本地终端 AI（如 Antigravity；Codex 等在 macOS 可尝试但尚未实测）。在 Boss直聘、智联招聘的职位列表页往下翻，既支持扫推荐与求职期望列表，也支持按关键词搜索并翻页，列出岗位（公司、岗位、地点、薪资、发布时间、链接）；两个平台共用一份黑名单与关注清单（帮盯特定公司和关键词）；智联只看 N 天内发布的；看过的、投过的不再列，同公司同岗位只留一条，可按关键词（支持按标签）跳过，支持在已保存结果中查找。使用者要扫 Boss、扫智联、两边都扫、按关键词搜岗位（如「在 Boss 搜 XX」「两边搜 XX」）、说「开始」「全部开始」「开始 Boss」「开始智联」、一次交代几件事、看新岗位、查清单里有没有某个岗位、拉黑某家公司或某个岗位、帮盯某家公司或关键词、说投了哪个、改天数、拦法、关键词或碰到验证时的处理、清空看过的记录、按核查方法复核或拟招呼语，说「继续」「继续扫描」「接着上次」，或问这个工具能做什么时用。结果只列给使用者看，不投递、不发消息、不看消息。版本 1.7.1。
+description: 寻找新岗位，适用于 Claude Code（配 Claude in Chrome 扩展）及 macOS 下已开启 Chrome AppleScript 授权的本地终端 AI（如 Antigravity 和 Codex CLI／桌面 App）。在 Boss直聘、智联招聘的职位列表页往下翻，既支持扫推荐与求职期望列表，也支持按关键词搜索并翻页，列出岗位（公司、岗位、地点、薪资、发布时间、链接）；两个平台共用一份黑名单与关注清单（帮盯特定公司和关键词）；智联只看 N 天内发布的；看过的、投过的不再列，同公司同岗位只留一条，可按关键词（支持按标签）跳过，支持在已保存结果中查找。使用者要扫 Boss、扫智联、两边都扫、按关键词搜岗位（如「在 Boss 搜 XX」「两边搜 XX」）、说「开始」「全部开始」「开始 Boss」「开始智联」、一次交代几件事、看新岗位、查清单里有没有某个岗位、拉黑某家公司或某个岗位、帮盯某家公司或关键词、说投了哪个、改天数、拦法、关键词或碰到验证时的处理、清空看过的记录、按核查方法复核或拟招呼语，说「继续」「继续扫描」「接着上次」，或问这个工具能做什么时用。结果只列给使用者看，不投递、不发消息、不看消息。版本 1.7.1。
 ---
 
 # 寻找新岗位
@@ -27,13 +27,13 @@ description: 寻找新岗位，适用于 Claude Code（配 Claude in Chrome 扩�
 
 ## 适用环境
 
-- 已实测可用的两套环境（macOS）：
+- 支持的运行环境（macOS）：
   1. **Claude Code + Claude in Chrome 扩展**：通过 `tabs_context_mcp`、`javascript_tool`、`get_page_text`、`navigate` 操作使用者自己的 Google Chrome。
-  2. **Antigravity 等 macOS 本地终端 AI（经使用者开启授权）**：使用者在 Google Chrome 菜单栏开启「显示 > 开发者 > 允许 Apple 事件中的 JavaScript」后，可通过 `osascript` 控制该 Chrome 标签页，并往页面主世界注入 `<script>` 执行完全相同的 `inject_*.js` / `__sRun` / `__sStatus` / `__sShow` 流程；不开 CDP 调试域，Boss 不会跳空白页。
+  2. **Antigravity、Codex CLI／桌面 App 等 macOS 本地终端 AI（经使用者开启授权）**：使用者在 Google Chrome 菜单栏开启「显示 > 开发者 > 允许 Apple 事件中的 JavaScript」后，可通过 `osascript` 控制该 Chrome 标签页，并往页面主世界注入 `<script>` 执行完全相同的 `inject_*.js` / `__sRun` / `__sStatus` / `__sShow` 流程；不开 CDP 调试域，Boss 不会跳空白页。
 - 不用任何客户端自带的无登录浏览器面板，也不用其它内置浏览工具。
-- **ChatGPT 网页版 / Codex 等其他 AI 客户端**：
+- **ChatGPT 网页版等无本地命令行权限的客户端**：
   - 网页版 ChatGPT 等无本地命令行权限的客户端用不了（跑不了 `jobscan.py` 和本地 `data/`），直接说明并停下。
-  - 如果你是 Codex 或其他有本地终端权限但尚未在此 skill 上实测的客户端：先如实说明「本工具目前在 macOS 的 Claude Code 和 Antigravity 上实测可用，在当前客户端尚未实测」。在 **macOS** 上，经使用者开启 Chrome「允许 Apple 事件中的 JavaScript」且允许 Apple 事件执行（如不被沙盒拦截）时，可以按上述 `osascript` 主世界 `<script>` 注入通道尝试；**若只能走常规浏览器调试通道（Playwright / CDP `Runtime`），Boss 直聘会因反调试在几秒内变空白，不能正常读列表**。无论哪种客户端，写好的步骤走不通就停下说明卡在哪，不要改用下载文件、右键复制链接、调用网站接口或无登录内置浏览器来凑结果。
+- Codex 在 macOS 上按第 2 种环境执行。若系统或 Codex 拦截 `osascript`，使用当前环境的授权入口放行该操作。碰到无法继续的步骤时说明原因，不要改用下载文件、右键复制链接、调用网站接口或无登录内置浏览器。
 - 你是 Claude Code，但对话里没有 Claude in Chrome 的工具，或调用后说没连上：扩展还没连好，按「第一次用」第 4 步带使用者连好。
 
 ## 红线（任何时候都不做）
@@ -70,7 +70,7 @@ description: 寻找新岗位，适用于 Claude Code（配 Claude in Chrome 扩�
 > 1. **准备好浏览器。** 请在这个 Chrome 里登录 Boss直聘、智联招聘。使用 Claude Code 需安装并连上 Claude in Chrome 扩展；在 macOS 上使用 Antigravity 等本地终端 AI，请在 Chrome 菜单栏开启「显示 > 开发者 > 允许 Apple 事件中的 JavaScript」。
 > 2. **设好求职期望（并选好目标城市）。** 请先在 Boss直聘、智联招聘各自设好目标职位、城市和薪资。本工具既可以沿推荐列表和求职期望列表翻页，也支持**按关键词搜索**（沿用页面当前城市，共用同一套黑名单与看过/投过记录）。
 >
-> 本工具已在 Claude Code（配扩展）与 Antigravity（macOS）实测可用；ChatGPT 网页版无法使用，Codex 等其他终端工具尚未实测（在 macOS 上可按 Chrome AppleScript 方式尝试；走常规浏览器调试通道时 Boss 直聘会跳成空白页）。
+> 本工具支持 Claude Code（配扩展）、Antigravity，以及 macOS 上有本地终端权限的 Codex CLI 和桌面 App。Codex 和 Antigravity 使用已登录并开启 Apple 事件 JavaScript 的 Google Chrome。ChatGPT 网页版无法运行本地命令。
 
 ### 它能做什么
 

@@ -11,8 +11,8 @@
   - **Antigravity 等 macOS 本地终端 AI**：在 Chrome 菜单栏打开「允许 Apple 事件中的 JavaScript」，走 `osascript` 主世界注入脚本读取页面，不开 CDP 调试通道，Boss 不会跳空白页。
 - **用 ChatGPT / Codex 能不能跑？**
   - **ChatGPT 网页版 / 普通桌面聊天窗：用不了。** 没法读写本地文件夹，跑不了 `jobscan.py` 和 `data/` 里的黑名单、看过/投过记录。
-  - **Codex（有本地终端权限的 CLI / App）：在 macOS 上可以试试。**
-    - 开启 Chrome「允许 Apple 事件中的 JavaScript」并放行 Apple 事件（Codex 默认沙盒可能会拦 `osascript`，需单独授权或提权），原理上能走同一套主世界注入跑通 Boss 和智联，目前尚未在 Codex 跑完过全流程。
+  - **Codex（有本地终端权限的 CLI / App）：支持在 macOS 上运行。**
+    - 使用已登录的 Google Chrome，开启「允许 Apple 事件中的 JavaScript」，并在系统或 Codex 提示时放行 `osascript`。Codex CLI 和桌面 App 可通过这个通道执行 Boss 直聘和智联招聘扫描。
     - 如果走自带浏览器工具 / Playwright / CDP `Runtime` 调试通道：**Boss 直聘会挂**（页面带反调试检测，一开 CDP 几秒就会变空白），这种通道下只能读智联。
 
 ## 它做什么 / 不做什么
@@ -58,7 +58,7 @@
   1. 在 Chrome 商店安装 [Claude in Chrome 扩展](https://chromewebstore.google.com/detail/claude/fcoeoabgfenejglbffodgkkbkcdhcgfn)（1.0.36+）。
   2. 用与 Claude Code **相同的 Claude 账号**登录；账号下有多个组织的，两边须选**同一个组织**。
   3. 终端运行 `claude --chrome`，或在 Claude Code 里输入 `/chrome` 设为默认启用（显示 `Status: Enabled`、`Extension: Installed` 即连好）。
-- **用 Antigravity 等 macOS 本地终端 AI（或尝试 Codex）**：
+- **用 Antigravity、Codex 等 macOS 本地终端 AI**：
   - 在 Chrome 顶部菜单勾选：**显示 → 开发者 → 允许 Apple 事件中的 JavaScript**（英文界面为 `View → Developer → Allow JavaScript from Apple Events`），并确保在这个 Chrome 里已经登录 Boss直聘、智联招聘：
 
   <img src="docs/chrome-allow-apple-events-js.jpg" width="600" alt="macOS Chrome 菜单：显示 → 开发者 → 允许 Apple 事件中的 JavaScript" />
